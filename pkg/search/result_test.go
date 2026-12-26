@@ -11,6 +11,88 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestUserIsBot(t *testing.T) {
+	tests := []struct {
+		name string
+		user User
+		want bool
+	}{
+		{
+			name: "bot account with REST node ID",
+			user: User{ID: "MDM6Qm90NDk2OTkzMzM=", Login: "dependabot[bot]", Type: "Bot"},
+			want: true,
+		},
+		{
+			name: "regular user",
+			user: User{ID: "MDQ6VXNlcjE2MTE1MTA=", Login: "williammartin", Type: "User"},
+			want: false,
+		},
+		{
+			name: "organization",
+			user: User{ID: "MDEyOk9yZ2FuaXphdGlvbjU5NzA0NzEx", Login: "cli", Type: "Organization"},
+			want: false,
+		},
+		{
+			name: "missing type with node ID",
+			user: User{ID: "123", Login: "test"},
+			want: false,
+		},
+		{
+			name: "empty type and empty ID",
+			user: User{Login: "foo"},
+			want: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, tt.user.IsBot())
+		})
+	}
+}
+
+func TestUserExportData(t *testing.T) {
+	tests := []struct {
+		name   string
+		user   User
+		output string
+	}{
+		{
+			name:   "bot account with REST node ID",
+			user:   User{ID: "MDM6Qm90NDk2OTkzMzM=", Login: "dependabot[bot]", Type: "Bot", URL: "https://github.com/apps/dependabot"},
+			output: `{"id":"MDM6Qm90NDk2OTkzMzM=","is_bot":true,"login":"dependabot[bot]","type":"Bot","url":"https://github.com/apps/dependabot"}`,
+		},
+		{
+			name:   "regular user",
+			user:   User{ID: "MDQ6VXNlcjE2MTE1MTA=", Login: "williammartin", Type: "User", URL: "https://github.com/williammartin"},
+			output: `{"id":"MDQ6VXNlcjE2MTE1MTA=","is_bot":false,"login":"williammartin","type":"User","url":"https://github.com/williammartin"}`,
+		},
+		{
+			name:   "organization",
+			user:   User{ID: "MDEyOk9yZ2FuaXphdGlvbjU5NzA0NzEx", Login: "cli", Type: "Organization", URL: "https://github.com/cli"},
+			output: `{"id":"MDEyOk9yZ2FuaXphdGlvbjU5NzA0NzEx","is_bot":false,"login":"cli","type":"Organization","url":"https://github.com/cli"}`,
+		},
+		{
+			name:   "missing type with node ID",
+			user:   User{ID: "123", Login: "test"},
+			output: `{"id":"123","is_bot":false,"login":"test","type":"","url":""}`,
+		},
+		{
+			name:   "empty type and empty ID",
+			user:   User{Login: "foo"},
+			output: `{"id":"","is_bot":true,"login":"app/foo","type":"","url":""}`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			exported := tt.user.ExportData()
+			buf := bytes.Buffer{}
+			enc := json.NewEncoder(&buf)
+			require.NoError(t, enc.Encode(exported))
+			assert.Equal(t, tt.output, strings.TrimSpace(buf.String()))
+		})
+	}
+}
+
 func TestCodeExportData(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -67,6 +149,15 @@ func TestCommitExportData(t *testing.T) {
 		commit Commit
 		output string
 	}{
+		{
+			name:   "exports REST bot author",
+			fields: []string{"author", "committer"},
+			commit: Commit{
+				Author:    User{ID: "MDM6Qm90NDk2OTkzMzM=", Login: "dependabot[bot]", Type: "Bot", URL: "https://github.com/apps/dependabot"},
+				Committer: User{ID: "MDQ6VXNlcjE5ODY0NDQ3", Login: "web-flow", Type: "User", URL: "https://github.com/web-flow"},
+			},
+			output: `{"author":{"id":"MDM6Qm90NDk2OTkzMzM=","is_bot":true,"login":"dependabot[bot]","type":"Bot","url":"https://github.com/apps/dependabot"},"committer":{"id":"MDQ6VXNlcjE5ODY0NDQ3","is_bot":false,"login":"web-flow","type":"User","url":"https://github.com/web-flow"}}`,
+		},
 		{
 			name:   "exports requested fields",
 			fields: []string{"author", "commit", "committer", "sha"},
@@ -137,6 +228,14 @@ func TestIssueExportData(t *testing.T) {
 		issue  Issue
 		output string
 	}{
+		{
+			name:   "exports REST bot author",
+			fields: []string{"author"},
+			issue: Issue{
+				Author: User{ID: "BOT_kgDOELvx6A", Login: "cli-triage[bot]", Type: "Bot", URL: "https://github.com/apps/cli-triage"},
+			},
+			output: `{"author":{"id":"BOT_kgDOELvx6A","is_bot":true,"login":"cli-triage[bot]","type":"Bot","url":"https://github.com/apps/cli-triage"}}`,
+		},
 		{
 			name:   "exports requested fields",
 			fields: []string{"assignees", "body", "commentsCount", "labels", "isLocked", "repository", "title", "updatedAt"},

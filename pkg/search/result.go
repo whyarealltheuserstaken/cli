@@ -257,17 +257,20 @@ type Label struct {
 	Name        string `json:"name"`
 }
 
+// IsBot reports whether u is a bot account.
+// REST search identifies bots with type "Bot" and still includes a node ID.
+// An empty ID remains a fallback for missing users, matching historical export
+// behavior for payloads that omit the account entirely.
 func (u User) IsBot() bool {
-	// copied from api/queries_issue.go
-	// would ideally be shared, but it would require coordinating a "user"
-	// abstraction in a bunch of places.
-	return u.ID == ""
+	return u.Type == "Bot" || u.ID == ""
 }
 
 func (u User) ExportData() map[string]any {
 	isBot := u.IsBot()
 	login := u.Login
-	if isBot {
+	// Missing users historically export as app/<login>. REST bots already use
+	// the "<slug>[bot]" login, so keep that value unchanged.
+	if u.ID == "" {
 		login = "app/" + login
 	}
 	return map[string]any{
