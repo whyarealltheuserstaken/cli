@@ -224,6 +224,13 @@ func (s *IOStreams) StartPager() error {
 		return err
 	}
 
+	pagerCmdEnv, pagerArgs := parsePagerCommand(pagerArgs)
+	// Whitespace, comments, env-only assignments, and quoted empty words name
+	// no executable. Treat those the same as an unset pager or "cat".
+	if len(pagerArgs) == 0 || pagerArgs[0] == "" {
+		return nil
+	}
+
 	pagerEnv := os.Environ()
 	for i, p := range slices.Backward(pagerEnv) {
 		if strings.HasPrefix(p, "PAGER=") {
@@ -236,6 +243,7 @@ func (s *IOStreams) StartPager() error {
 	if _, ok := os.LookupEnv("LV"); !ok {
 		pagerEnv = append(pagerEnv, "LV=-c")
 	}
+	pagerEnv = append(pagerEnv, pagerCmdEnv...)
 
 	pagerExe, err := safeexec.LookPath(pagerArgs[0])
 	if err != nil {
@@ -260,6 +268,39 @@ func (s *IOStreams) StartPager() error {
 	}
 	s.pagerProcess = pagerCmd.Process
 	return nil
+}
+
+// parsePagerCommand splits leading NAME=value assignments from a tokenized
+// pager command. Remaining tokens are the executable and its arguments.
+func parsePagerCommand(args []string) (env []string, cmd []string) {
+	i := 0
+	for i < len(args) && isPagerEnvAssignment(args[i]) {
+		i++
+	}
+	if i == 0 {
+		return nil, args
+	}
+	if i == len(args) {
+		return args, nil
+	}
+	return args[:i], args[i:]
+}
+
+func isPagerEnvAssignment(arg string) bool {
+	eq := strings.IndexByte(arg, '=')
+	if eq <= 0 {
+		return false
+	}
+	for i := range eq {
+		c := arg[i]
+		switch {
+		case c >= 'A' && c <= 'Z', c >= 'a' && c <= 'z', c == '_':
+		case i > 0 && c >= '0' && c <= '9':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func (s *IOStreams) StopPager() {
