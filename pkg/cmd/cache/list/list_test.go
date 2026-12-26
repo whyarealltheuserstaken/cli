@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"net/http"
+	"os"
 	"testing"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/cli/cli/v2/pkg/iostreams"
 	"github.com/google/shlex"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestNewCmdList(t *testing.T) {
@@ -363,6 +365,232 @@ func (e *verboseExporter) Write(io *iostreams.IOStreams, data any) error {
 		return err
 	}
 	return nil
+}
+
+func TestListRunPager(t *testing.T) {
+	now := time.Date(2023, 1, 1, 1, 1, 1, 1, time.UTC)
+	cache := shared.Cache{
+		Id:             1,
+		Key:            "foo",
+		CreatedAt:      time.Date(2021, 1, 1, 1, 1, 1, 1, time.UTC),
+		LastAccessedAt: time.Date(2022, 1, 1, 1, 1, 1, 1, time.UTC),
+		SizeInBytes:    100,
+	}
+	jsonExporter := cmdutil.NewJSONExporter()
+	jsonExporter.SetFields([]string{"id"})
+
+	const missingPager = "__gh_pager_nonexistent_95081__"
+	const brokenPager = `less "`
+
+	tests := []struct {
+		name           string
+		tty            bool
+		env            map[string]string
+		exporter       cmdutil.Exporter
+		caches         []shared.Cache
+		wantStdout     string
+		wantJSON       bool
+		wantStderr     string
+		wantPagerError bool
+	}{
+		{
+			name: "json with missing GH_PAGER writes pager error to stderr",
+			tty:  true,
+			env: map[string]string{
+				"GH_PAGER": missingPager,
+				"PAGER":    "cat",
+			},
+			exporter:       jsonExporter,
+			caches:         []shared.Cache{cache},
+			wantStdout:     `[{"id":1}]` + "\n",
+			wantJSON:       true,
+			wantPagerError: true,
+		},
+		{
+			name: "json with missing PAGER writes pager error to stderr",
+			tty:  true,
+			env: map[string]string{
+				"PAGER": missingPager,
+			},
+			exporter:       jsonExporter,
+			caches:         []shared.Cache{cache},
+			wantStdout:     `[{"id":1}]` + "\n",
+			wantJSON:       true,
+			wantPagerError: true,
+		},
+		{
+			name: "json with GH_PAGER=cat ignores a missing PAGER",
+			tty:  true,
+			env: map[string]string{
+				"GH_PAGER": "cat",
+				"PAGER":    missingPager,
+			},
+			exporter:   jsonExporter,
+			caches:     []shared.Cache{cache},
+			wantStdout: `[{"id":1}]` + "\n",
+			wantJSON:   true,
+		},
+		{
+			name: "json with blank GH_PAGER does not start a pager",
+			tty:  true,
+			env: map[string]string{
+				"GH_PAGER": "",
+				"PAGER":    missingPager,
+			},
+			exporter:   jsonExporter,
+			caches:     []shared.Cache{cache},
+			wantStdout: `[{"id":1}]` + "\n",
+			wantJSON:   true,
+		},
+		{
+			name: "json on non-TTY ignores a missing pager",
+			tty:  false,
+			env: map[string]string{
+				"GH_PAGER": missingPager,
+			},
+			exporter:   jsonExporter,
+			caches:     []shared.Cache{cache},
+			wantStdout: `[{"id":1}]` + "\n",
+			wantJSON:   true,
+		},
+		{
+			name: "json with no caches still keeps stdout valid when pager fails",
+			tty:  true,
+			env: map[string]string{
+				"GH_PAGER": missingPager,
+			},
+			exporter:       jsonExporter,
+			caches:         []shared.Cache{},
+			wantStdout:     "[]\n",
+			wantJSON:       true,
+			wantPagerError: true,
+		},
+		{
+			name: "json with unparsable pager command writes pager error to stderr",
+			tty:  true,
+			env: map[string]string{
+				"GH_PAGER": brokenPager,
+			},
+			exporter:       jsonExporter,
+			caches:         []shared.Cache{cache},
+			wantStdout:     `[{"id":1}]` + "\n",
+			wantJSON:       true,
+			wantStderr:     "failed to start pager: EOF found when expecting closing quote\n",
+			wantPagerError: true,
+		},
+		{
+			name: "table on TTY writes pager error to stderr",
+			tty:  true,
+			env: map[string]string{
+				"GH_PAGER": missingPager,
+			},
+			caches: []shared.Cache{cache},
+			wantStdout: heredoc.Doc(`
+
+Showing 1 of 1 cache in OWNER/REPO
+
+ID  KEY  SIZE   CREATED            ACCESSED
+1   foo  100 B  about 2 years ago  about 1 year ago
+`),
+			wantPagerError: true,
+		},
+		{
+			name: "table on non-TTY ignores a missing pager",
+			tty:  false,
+			env: map[string]string{
+				"PAGER": missingPager,
+			},
+			caches:     []shared.Cache{cache},
+			wantStdout: "1\tfoo\t100 B\t2021-01-01T01:01:01Z\t2022-01-01T01:01:01Z\n",
+		},
+		{
+			name: "table on TTY with GH_PAGER=cat prints the table",
+			tty:  true,
+			env: map[string]string{
+				"GH_PAGER": "cat",
+			},
+			caches: []shared.Cache{cache},
+			wantStdout: heredoc.Doc(`
+
+Showing 1 of 1 cache in OWNER/REPO
+
+ID  KEY  SIZE   CREATED            ACCESSED
+1   foo  100 B  about 2 years ago  about 1 year ago
+`),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reg := &httpmock.Registry{}
+			reg.Register(
+				httpmock.REST("GET", "repos/OWNER/REPO/actions/caches"),
+				httpmock.JSONResponse(shared.CachePayload{
+					ActionsCaches: tt.caches,
+					TotalCount:    len(tt.caches),
+				}),
+			)
+			defer reg.Verify(t)
+
+			ios, _, stdout, stderr := iostreams.Test()
+			ios.SetStdoutTTY(tt.tty)
+			ios.SetStdinTTY(tt.tty)
+			ios.SetStderrTTY(tt.tty)
+			ios.SetPager(pagerFromEnv(t, tt.env))
+
+			opts := ListOptions{
+				IO:       ios,
+				Exporter: tt.exporter,
+				Now:      now,
+				Limit:    30,
+				HttpClient: func() (*http.Client, error) {
+					return &http.Client{Transport: reg}, nil
+				},
+				BaseRepo: func() (ghrepo.Interface, error) {
+					return ghrepo.New("OWNER", "REPO"), nil
+				},
+			}
+
+			err := listRun(&opts)
+			require.NoError(t, err)
+
+			if tt.wantJSON {
+				assert.JSONEq(t, tt.wantStdout, stdout.String())
+				assert.Equal(t, tt.wantStdout, stdout.String())
+			} else {
+				assert.Equal(t, tt.wantStdout, stdout.String())
+			}
+			assert.NotContains(t, stdout.String(), "Failed to start pager")
+			assert.NotContains(t, stdout.String(), "failed to start pager")
+
+			if tt.wantStderr != "" {
+				assert.Equal(t, tt.wantStderr, stderr.String())
+			} else if tt.wantPagerError {
+				assert.Contains(t, stderr.String(), "failed to start pager:")
+			} else {
+				assert.Empty(t, stderr.String())
+			}
+		})
+	}
+}
+
+// pagerFromEnv applies the same GH_PAGER and PAGER precedence used when gh
+// starts, ignoring config so these tests stay isolated from the operator.
+func pagerFromEnv(t *testing.T, env map[string]string) string {
+	t.Helper()
+	t.Setenv("GH_PAGER", "")
+	require.NoError(t, os.Unsetenv("GH_PAGER"))
+	t.Setenv("PAGER", "")
+	require.NoError(t, os.Unsetenv("PAGER"))
+	for k, v := range env {
+		t.Setenv(k, v)
+	}
+
+	pager := os.Getenv("PAGER")
+	if ghPager, ok := os.LookupEnv("GH_PAGER"); ok {
+		pager = ghPager
+	}
+	return pager
 }
 
 func Test_humanFileSize(t *testing.T) {
