@@ -460,6 +460,10 @@ var localExtensionUpgradeError = errors.New("local extensions can not be upgrade
 var upToDateError = errors.New("already up to date")
 var noExtensionsInstalledError = errors.New("no extensions installed")
 
+func latestVersionLookupError(name string) error {
+	return fmt.Errorf("unable to retrieve latest version for extension %q", name)
+}
+
 func (m *Manager) Upgrade(name string, force bool) error {
 	// Fetch metadata during list only when upgrading all extensions.
 	// This is a performance improvement so that we don't make a
@@ -481,7 +485,7 @@ func (m *Manager) Upgrade(name string, force bool) error {
 		}
 		// For single extensions manually retrieve latest version since we forgo doing it during list.
 		if latestVersion := f.LatestVersion(); latestVersion == "" {
-			return fmt.Errorf("unable to retrieve latest version for extension %q", name)
+			return latestVersionLookupError(name)
 		}
 		return m.upgradeExtensions([]*Extension{f}, force)
 	}
@@ -527,6 +531,11 @@ func (m *Manager) upgradeExtension(ext *Extension, force bool) error {
 	}
 	if !force && ext.IsPinned() {
 		return pinnedExtensionUpgradeError
+	}
+	// UpdateAvailable treats a failed latest-version lookup as "no update".
+	// Surface that failure so --all does not report the extension as up to date.
+	if ext.LatestVersion() == "" {
+		return latestVersionLookupError(ext.Name())
 	}
 	if !ext.UpdateAvailable() {
 		return upToDateError

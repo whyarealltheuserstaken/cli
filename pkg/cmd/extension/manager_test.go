@@ -2,6 +2,7 @@ package extension
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -314,6 +315,170 @@ func TestManager_Upgrade_NoMatchingExtension(t *testing.T) {
 	assert.Equal(t, "", stderr.String())
 	gc.AssertExpectations(t)
 	gcOne.AssertExpectations(t)
+}
+
+func TestManager_Upgrade_NamedLatestVersionLookupFailure(t *testing.T) {
+	dataDir := t.TempDir()
+	updateDir := t.TempDir()
+	extDir := filepath.Join(dataDir, "extensions", "gh-secure")
+	require.NoError(t, stubExtension(filepath.Join(extDir, "gh-secure")))
+
+	ios, _, stdout, stderr := iostreams.Test()
+	gc, gcOne := &mockGitClient{}, &mockGitClient{}
+	gc.On("ForRepo", extDir).Return(gcOne)
+	gcOne.On("CommandOutput", []string{"ls-remote", "origin", "HEAD"}).Return("", errors.New("not found"))
+
+	m := newTestManager(dataDir, updateDir, nil, gc, ios)
+	err := m.Upgrade("secure", false)
+	require.EqualError(t, err, `unable to retrieve latest version for extension "secure"`)
+	assert.Equal(t, "", stdout.String())
+	assert.Equal(t, "", stderr.String())
+	gc.AssertExpectations(t)
+	gcOne.AssertExpectations(t)
+}
+
+func TestManager_UpgradeAll_GitLatestVersionLookupFailure(t *testing.T) {
+	dataDir := t.TempDir()
+	updateDir := t.TempDir()
+	extDir := filepath.Join(dataDir, "extensions", "gh-secure")
+	require.NoError(t, stubExtension(filepath.Join(extDir, "gh-secure")))
+
+	ios, _, stdout, stderr := iostreams.Test()
+	gc, gcOne := &mockGitClient{}, &mockGitClient{}
+	gc.On("ForRepo", extDir).Return(gcOne)
+	gcOne.On("CommandOutput", []string{"ls-remote", "origin", "HEAD"}).Return("", errors.New("not found"))
+	gcOne.On("CommandOutput", []string{"rev-parse", "HEAD"}).Return("abcd1234abcd1234", nil)
+
+	m := newTestManager(dataDir, updateDir, nil, gc, ios)
+	err := m.Upgrade("", false)
+	require.EqualError(t, err, "some extensions failed to upgrade")
+	assert.Equal(t, "[secure]: unable to retrieve latest version for extension \"secure\"\n", stdout.String())
+	assert.Equal(t, "", stderr.String())
+	gc.AssertExpectations(t)
+	gcOne.AssertExpectations(t)
+}
+
+func TestManager_UpgradeAll_BinaryLatestVersionLookupFailure(t *testing.T) {
+	dataDir := t.TempDir()
+	require.NoError(t, stubBinaryExtension(
+		filepath.Join(dataDir, "extensions", "gh-broken"),
+		binManifest{
+			Owner: "owner",
+			Name:  "gh-broken",
+			Host:  "example.com",
+			Tag:   "v1.0.0",
+		}))
+
+	reg := &httpmock.Registry{}
+	defer reg.Verify(t)
+	registerLatestReleaseLookups(reg, "owner/gh-broken", httpmock.StatusStringResponse(http.StatusNotFound, "Not Found"), 2)
+
+	ios, _, stdout, stderr := iostreams.Test()
+	m := newTestManager(dataDir, t.TempDir(), &http.Client{Transport: reg}, nil, ios)
+	err := m.Upgrade("", false)
+	require.EqualError(t, err, "some extensions failed to upgrade")
+	assert.Equal(t, "[broken]: unable to retrieve latest version for extension \"broken\"\n", stdout.String())
+	assert.Equal(t, "", stderr.String())
+}
+
+func TestManager_UpgradeAll_MixedBatch(t *testing.T) {
+	dataDir := t.TempDir()
+	for _, ext := range []binManifest{
+		{Owner: "owner", Name: "gh-broken", Host: "example.com", Tag: "v1.0.0"},
+		{Owner: "owner", Name: "gh-current", Host: "example.com", Tag: "v1.0.0"},
+		{Owner: "owner", Name: "gh-newer", Host: "example.com", Tag: "v1.0.0"},
+		{Owner: "owner", Name: "gh-pinned", Host: "example.com", Tag: "v1.0.0", IsPinned: true},
+	} {
+		require.NoError(t, stubBinaryExtension(filepath.Join(dataDir, "extensions", ext.Name), ext))
+	}
+	require.NoError(t, stubLocalExtension(dataDir, filepath.Join(dataDir, "extensions", "gh-local", "gh-local")))
+
+	reg := &httpmock.Registry{}
+	defer reg.Verify(t)
+	registerLatestReleaseLookups(reg, "owner/gh-broken", httpmock.StatusStringResponse(http.StatusNotFound, "Not Found"), 2)
+	registerLatestReleaseLookups(reg, "owner/gh-current", httpmock.JSONResponse(release{Tag: "v1.0.0"}), 1)
+	registerLatestReleaseLookups(reg, "owner/gh-newer", httpmock.JSONResponse(release{
+		Tag: "v1.0.1",
+		Assets: []releaseAsset{
+			{
+				Name:   "gh-newer-windows-amd64.exe",
+				APIURL: "https://example.com/release/newer",
+			},
+		},
+	}), 2)
+	registerLatestReleaseLookups(reg, "owner/gh-pinned", httpmock.JSONResponse(release{Tag: "v1.0.1"}), 1)
+	reg.Register(
+		httpmock.REST("GET", "release/newer"),
+		httpmock.StringResponse("FAKE UPGRADED BINARY"))
+
+	ios, _, stdout, stderr := iostreams.Test()
+	m := newTestManager(dataDir, t.TempDir(), &http.Client{Transport: reg}, nil, ios)
+	err := m.Upgrade("", false)
+	require.EqualError(t, err, "some extensions failed to upgrade")
+	assert.Equal(t, heredoc.Doc(`
+		[ broken]: unable to retrieve latest version for extension "broken"
+		[current]: already up to date
+		[  local]: local extensions can not be upgraded
+		[  newer]: upgraded from v1.0.0 to v1.0.1
+		[ pinned]: pinned extensions can not be upgraded
+	`), stdout.String())
+	assert.Equal(t, "", stderr.String())
+
+	manifest, err := os.ReadFile(filepath.Join(dataDir, "extensions", "gh-newer", manifestName))
+	require.NoError(t, err)
+	var bm binManifest
+	require.NoError(t, yaml.Unmarshal(manifest, &bm))
+	assert.Equal(t, "v1.0.1", bm.Tag)
+}
+
+func TestManager_UpgradeAll_LatestVersionLookupFailure_Repeated(t *testing.T) {
+	dataDir := t.TempDir()
+	require.NoError(t, stubBinaryExtension(
+		filepath.Join(dataDir, "extensions", "gh-broken"),
+		binManifest{
+			Owner: "owner",
+			Name:  "gh-broken",
+			Host:  "example.com",
+			Tag:   "v1.0.0",
+		}))
+	require.NoError(t, stubBinaryExtension(
+		filepath.Join(dataDir, "extensions", "gh-current"),
+		binManifest{
+			Owner: "owner",
+			Name:  "gh-current",
+			Host:  "example.com",
+			Tag:   "v1.0.0",
+		}))
+
+	reg := &httpmock.Registry{}
+	defer reg.Verify(t)
+	registerLatestReleaseLookups(reg, "owner/gh-broken", httpmock.StatusStringResponse(http.StatusNotFound, "Not Found"), 4)
+	registerLatestReleaseLookups(reg, "owner/gh-current", httpmock.JSONResponse(release{Tag: "v1.0.0"}), 2)
+
+	ios, _, stdout, stderr := iostreams.Test()
+	m := newTestManager(dataDir, t.TempDir(), &http.Client{Transport: reg}, nil, ios)
+
+	wantOut := heredoc.Doc(`
+		[ broken]: unable to retrieve latest version for extension "broken"
+		[current]: already up to date
+	`)
+	for range 2 {
+		stdout.Reset()
+		stderr.Reset()
+		err := m.Upgrade("", false)
+		require.EqualError(t, err, "some extensions failed to upgrade")
+		assert.Equal(t, wantOut, stdout.String())
+		assert.Equal(t, "", stderr.String())
+	}
+}
+
+func registerLatestReleaseLookups(reg *httpmock.Registry, repo string, resp httpmock.Responder, times int) {
+	for range times {
+		reg.Register(
+			httpmock.REST("GET", "api/v3/repos/"+repo+"/releases/latest"),
+			resp,
+		)
+	}
 }
 
 func TestManager_UpgradeExtensions(t *testing.T) {
